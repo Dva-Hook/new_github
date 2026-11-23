@@ -23,7 +23,7 @@ import hashlib
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from threading import Event, Lock
+from threading import Event, Lock, Thread
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -90,6 +90,21 @@ REPLAY_PROBE_TIMEOUT = 15.0
 # 服务端就已经判定通过并把页面换成 "You're All Set!"。此时再等 blob 只会白等
 # 到超时，最后报"未捕获到 Arkose blob"，把一次成功的注册当成失败。
 BLOB_WAIT_SUCCESS_PROBE_INTERVAL = 1.0
+# 验证码阶段的硬预算：从进入 captcha-gate 开始计时，覆盖等 blob、原生求解、
+# harness 回退和所有就地重试。实测缺少总预算时整条流程能跑到 150 分钟
+# （Actions 的进程级上限），期间反复求解同一挑战，日志尾部堆满
+# challenge_already_solved。这里必须在 Python 内主动收口。
+CAPTCHA_STAGE_BUDGET = float(os.getenv("BATTLENET_CAPTCHA_BUDGET_SECONDS", "1200"))
+# 单次求解（一次原生尝试或一次 harness 求解页）的预算。求解循环本身最多
+# 12 轮、每轮等 30–45 秒，没有这个上限时单次尝试就能吃掉十分钟。
+SOLVER_ATTEMPT_BUDGET = float(os.getenv("BATTLENET_SOLVER_ATTEMPT_SECONDS", "420"))
+# 交互式等待的上限。非 TTY（Actions / stdin 被重定向）直接跳过，避免 error
+# 分支的 input() 把 job 挂到进程级超时；TTY 下也最多等这么久。
+WAIT_USER_TIMEOUT = float(os.getenv("BATTLENET_WAIT_USER_SECONDS", "60"))
+# 启动阶段预算：从构造 FirefoxPage 到注册起始页就绪。构造本身是原生调用，
+# Python 侧无法中断，仍由 Actions 的 timeout-minutes 兜底；这里限制的是
+# 构造之后的 page.get 与首屏识别，避免慢启动继续拖长整条流程。
+STARTUP_BUDGET = float(os.getenv("BATTLENET_STARTUP_BUDGET_SECONDS", "120"))
 
 
 # ==================== Arkose Blob 捕获器 ====================
@@ -1483,6 +1498,7 @@ def auto_solve_yescaptcha_tab(
     answer_prefix: str = "",
     reuse_wave: Optional[dict] = None,
     root_page: Any = None,
+    deadline: Optional[float] = None,
 ) -> tuple[str, dict]:
     """V6 per-wave 动态题图 -> YesCaptcha 分类 -> 箭头 -> Submit -> token。
 
@@ -1492,6 +1508,9 @@ def auto_solve_yescaptcha_tab(
 
     ``reuse_wave`` 是上一轮返回的 replay 记录；给定时先按它重放一次，
     重放后仍未拿到 token 再走正常的抓图分类流程。
+
+    ``deadline`` 是 ``time.monotonic()`` 时间戳；超过后立即抛 TimeoutError，
+    避免求解循环（最多 12 轮、每轮 30–45 秒）把验证码阶段总预算耗尽。
     """
     api_key = os.getenv("YESCAPTCHA_API_KEY", YESCAPTCHA_API_KEY).strip()
     if not api_key:
@@ -1503,6 +1522,7 @@ def auto_solve_yescaptcha_tab(
     seen: set[str] = set()
     actions: list[dict[str, Any]] = []
     replay: dict[str, Any] = dict(reuse_wave) if reuse_wave else {}
+    deadline = deadline if deadline is not None else time.monotonic() + SOLVER_ATTEMPT_BUDGET
 
     token = wait_token_quick(solver_tab, 2.0)
     if token:
@@ -1514,17 +1534,26 @@ def auto_solve_yescaptcha_tab(
     # 挂在注册页那棵树上（实测 all_contexts(solver_tab)=1，all_contexts(page)=4）。
     # 只枚举求解标签自己的话，这里必然 25 秒超时、后面必然点不到。
     extra = (root_page,) if root_page is not None else ()
-    if not wait_verify_button(solver_tab, *extra, timeout=25.0):
+    if not wait_verify_button(
+        solver_tab, *extra, timeout=min(25.0, max(1.0, deadline - time.monotonic()))
+    ):
         print("  ⚠️ Verify 按钮迟迟没渲染出来；下面仍尝试点一次，若抓不到题图问题就在这里")
         # 页面可能是空白的（连 iframe 都没有）。把运行时状态落盘，否则只剩
         # 一行"没渲染出来"，分不清是 harness 没跑、api.js 没加载，还是 CSP 拦了。
         with contextlib.suppress(Exception):
             save_solver_diagnostics(solver_tab, out, prefix=f"{answer_prefix or ''}solver_blank".lstrip("_"))
-    if not click_verify(solver_tab, *extra, timeout=20.0):
+    if not click_verify(
+        solver_tab, *extra, timeout=min(20.0, max(1.0, deadline - time.monotonic()))
+    ):
         print("  ⚠️ 未点到 Arkose Verify 按钮；若接下来抓不到题图，问题就在这里")
 
     if replay.get("answer") is not None:
-        kind, value = wait_image_or_token(catcher, seen, REPLAY_PROBE_TIMEOUT, solver_tab)
+        kind, value = wait_image_or_token(
+            catcher,
+            seen,
+            min(REPLAY_PROBE_TIMEOUT, max(1.0, deadline - time.monotonic())),
+            solver_tab,
+        )
         if kind == "token":
             return str(value), replay
         if kind == "image":
@@ -1540,22 +1569,35 @@ def auto_solve_yescaptcha_tab(
             )
             if not submit_ok:
                 raise RuntimeError("重放轮 Submit 点击失败")
-            token = wait_token_quick(solver_tab, 3.0)
+            token = wait_token_quick(
+                solver_tab, min(3.0, max(0.1, deadline - time.monotonic()))
+            )
             if token:
                 return token, replay
             replay = {}
 
     for wave in range(12):
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"Arkose 求解超过单次预算 {SOLVER_ATTEMPT_BUDGET:.0f} 秒"
+            )
         token = wait_token_quick(solver_tab, 0.8)
         if token:
             return token, replay
-        kind, value = wait_image_or_token(catcher, seen, 45.0 if wave == 0 else 30.0, solver_tab)
+        kind, value = wait_image_or_token(
+            catcher,
+            seen,
+            min(45.0 if wave == 0 else 30.0, max(1.0, deadline - time.monotonic())),
+            solver_tab,
+        )
         if kind == "token":
             return str(value), replay
         if not value:
             # 本轮没抓到新题图。若已解出 token 就返回；否则如实报错，
             # 不去猜答案（宁可失败也不提交一个赌博性的答案）。
-            token = wait_token_quick(solver_tab, 30.0)
+            token = wait_token_quick(
+                solver_tab, min(30.0, max(1.0, deadline - time.monotonic()))
+            )
             if token:
                 return token, replay
             raise RuntimeError(f"第 {wave} 轮未捕获到新的 Arkose 题图")
@@ -1564,7 +1606,9 @@ def auto_solve_yescaptcha_tab(
         sha = record.get("sha256") or hashlib.sha256(data).hexdigest()
         seen.add(sha)
         image_path = save_image_record(record, images_dir, wave, prefix=answer_prefix or "yescaptcha")
-        question = extract_dynamic_prompt(solver_tab, timeout=5.0)
+        question = extract_dynamic_prompt(
+            solver_tab, timeout=min(5.0, max(0.5, deadline - time.monotonic()))
+        )
         question_stem = clean_prompt(question["prompt"])
         # Arkose 为每一步都发新題图；若题干与刚解过的完全相同，说明这多半不是
         # 新挑战（陈旧响应），拿这张新图去问分类会得到与旧題干不匹配的错答案。
@@ -1614,7 +1658,9 @@ def auto_solve_yescaptcha_tab(
         if token:
             return token, replay
 
-    token = wait_token_quick(solver_tab, 30.0)
+    token = wait_token_quick(
+        solver_tab, min(30.0, max(1.0, deadline - time.monotonic()))
+    )
     if token:
         return token, replay
     raise RuntimeError("Arkose 求解超过最大轮次仍未返回 token")
@@ -1644,9 +1690,27 @@ def generate_identity():
         "country": "USA",
     }
 
-def wait_user(msg="按回车继续..."):
+def wait_user(msg="按回车继续...", timeout: float = WAIT_USER_TIMEOUT):
+    """有界交互等待：非 TTY 直接跳过，TTY 下最多等 timeout 秒。
+
+    Actions 或 stdin 被重定向时，``input()`` 会立即 EOFError 或永久阻塞
+    （取决于 runner 是否分配 stdin）；这里统一按非交互处理，避免 error
+    分支把整个 job 挂到进程级超时。
+    """
     print(f"\n{'='*60}\n{msg}\n{'='*60}")
-    input()
+    if not sys.stdin or not sys.stdin.isatty():
+        print(f"（非交互环境，跳过等待）")
+        return
+    print(f"（{timeout:.0f} 秒内无输入将自动继续）")
+    done = Event()
+
+    def _read() -> None:
+        with contextlib.suppress(Exception):
+            input()
+        done.set()
+
+    Thread(target=_read, daemon=True).start()
+    done.wait(max(0.1, timeout))
 
 def get_step(page):
     for ctx in all_contexts(page):
@@ -2210,35 +2274,54 @@ def wait_verify_button(solver_tab: Any, *extra_roots: Any, timeout: float = 20.0
     return False
 
 
-def auto_solve_native_tab(page: Any, catcher: RuyiArkoseImageCatcher, out: Path) -> str:
+def auto_solve_native_tab(
+    page: Any,
+    catcher: RuyiArkoseImageCatcher,
+    out: Path,
+    deadline: Optional[float] = None,
+) -> str:
     """兜底：在原注册页让 Arkose 自己渲染，逐轮用上一套图流程解，提交后读 token。
 
     与 ``auto_solve_yescaptcha_tab`` 的差别只在"答案怎么落地"——这里必须点
     Arkose 自己 DOM 里的按钮，而不是取消解器页面上的钩子；其余（題图捕获、
     题干读取、YesCaptcha 分类、箭头、Submit）复用同一批函数。
+
+    ``deadline`` 是 ``time.monotonic()`` 时间戳；超过后立即抛 TimeoutError，
+    不再进入下一轮等待，避免 12 轮 × 30–45 秒把验证码阶段预算耗尽。
     """
     reset_image_catcher(catcher)
     seen: set[str] = set()
     images_dir = out / "yescaptcha_images"
     actions: list[dict[str, Any]] = []
+    deadline = deadline if deadline is not None else time.monotonic() + SOLVER_ATTEMPT_BUDGET
     token = wait_native_token(page, 1.0)
     if token:
         return token
     # 原页上 Arkose 是站点自己加载的，iframe 出现 ≠ 按钮已挂载；先等按钮渲染出来。
-    if not wait_verify_button(page, timeout=25.0):
+    if not wait_verify_button(page, timeout=min(25.0, max(1.0, deadline - time.monotonic()))):
         print("  ⚠️ 原页 Verify 按钮迟迟没渲染出来；下面仍尝试点一次")
-    if not click_verify(page, timeout=20.0):
+    if not click_verify(page, timeout=min(20.0, max(1.0, deadline - time.monotonic()))):
         print("  ⚠️ 未点到 Arkose Verify 按钮；若接下来抓不到题图，问题就在这里")
 
     for wave in range(12):
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"原生 Arkose 求解超过单次预算 {SOLVER_ATTEMPT_BUDGET:.0f} 秒"
+            )
         token = wait_native_token(page, 0.8)
         if token:
             return token
-        kind, value = wait_image_or_token(catcher, seen, 30.0 if wave else 45.0, page)
+        wait_seconds = min(
+            30.0 if wave else 45.0,
+            max(1.0, deadline - time.monotonic()),
+        )
+        kind, value = wait_image_or_token(catcher, seen, wait_seconds, page)
         if kind == "token":
             return str(value)
         if not value:
-            token = wait_native_token(page, 20.0)
+            token = wait_native_token(
+                page, min(20.0, max(1.0, deadline - time.monotonic()))
+            )
             if token:
                 return token
             raise RuntimeError(f"原生求解第 {wave} 轮未捕获到新的 Arkose 题图")
@@ -2515,13 +2598,27 @@ def auto_register(email, identity, firefox_path: str = ""):
     opts.set_browser_path(firefox_path)
 
     print("\n启动浏览器...")
+    # FirefoxPage 构造是原生调用，Python 侧无法中断；进程级兜底由 Actions
+    # 的 timeout-minutes 负责。构造完成后的首屏加载与识别则必须受 STARTUP_BUDGET
+    # 约束，避免慢启动把后续验证码阶段的预算挤掉。
+    startup_started = time.monotonic()
     page = FirefoxPage(opts)
     catcher = None
     kasada = None
 
     try:
-        page.get("https://account.battle.net/creation/flow/creation-full", wait='interactive', timeout=30)
-        if not wait_for_step(page, 'account-name', timeout=12.0):
+        startup_remaining = STARTUP_BUDGET - (time.monotonic() - startup_started)
+        if startup_remaining <= 1.0:
+            raise RuntimeError(f"浏览器启动超过 {STARTUP_BUDGET:.0f} 秒预算，停止")
+        page.get(
+            "https://account.battle.net/creation/flow/creation-full",
+            wait='interactive',
+            timeout=min(30.0, startup_remaining),
+        )
+        startup_remaining = STARTUP_BUDGET - (time.monotonic() - startup_started)
+        if startup_remaining <= 1.0:
+            raise RuntimeError(f"浏览器启动+首屏加载超过 {STARTUP_BUDGET:.0f} 秒预算，停止")
+        if not wait_for_step(page, 'account-name', timeout=min(12.0, startup_remaining)):
             raise RuntimeError(f"注册起始页未就绪，当前步骤={get_step(page)}")
         # KASADA 记录器与 Arkose 捕获器同时启动，观察窗口覆盖整条流程。
         # 必须在 BattleTag 提交之前订阅，否则 p.js / ips.js 可能在
@@ -2649,10 +2746,18 @@ def auto_register(email, identity, firefox_path: str = ""):
 
             elif current == 'captcha-gate':
                 print("\n✓ 到达验证码页面！")
+                stage_deadline = time.monotonic() + CAPTCHA_STAGE_BUDGET
+                print(
+                    f"\n验证码阶段预算: {CAPTCHA_STAGE_BUDGET:.0f} 秒"
+                    "（含等 blob、求解、注入与所有重试）"
+                )
                 # 等 blob 的同时探测注册成功：站点并不总是先发 Arkose 请求，
                 # 有时 gate 刚出现就直接放行成 "You're All Set!"，此时死等 blob
                 # 会一路超时并把这次成功误报成"未捕获到 Arkose blob"。
-                blob, early_success = catcher.wait_for_blob(timeout=45.0, expected_email=email)
+                blob, early_success = catcher.wait_for_blob(
+                    timeout=min(45.0, max(1.0, stage_deadline - time.monotonic())),
+                    expected_email=email,
+                )
                 if early_success:
                     print(f"\n✓ 等 Arkose blob 期间页面已直接注册成功，无需求解验证码: {early_success}")
                     catcher.stop()
@@ -2663,7 +2768,19 @@ def auto_register(email, identity, firefox_path: str = ""):
                 if not blob:
                     raise RuntimeError("未捕获到 Arkose blob，立即结束；不会调用 YesCaptcha")
 
-                public_key = catcher.captured_pk
+                # sitekey 以页面 capture 元素为权威来源，网络捕获只作旁证。
+                # 两者不一致时立即停手：拿旧/错的 public_key 求解，Arkose
+                # 每次都会判无效，最后把重试拖成几十分钟的死循环。
+                gate_params = extract_captcha_site_key(page)
+                dom_public_key = str(gate_params.get("publicKey") or "").strip().upper()
+                captured_public_key = str(catcher.captured_pk or "").strip().upper()
+                if dom_public_key and captured_public_key and dom_public_key != captured_public_key:
+                    raise RuntimeError(
+                        "Arkose sitekey 冲突：页面 data-captcha-src="
+                        f"{dom_public_key}，网络捕获={captured_public_key}；"
+                        "立即结束，避免用错 public_key 反复求解"
+                    )
+                public_key = dom_public_key or captured_public_key
                 if not public_key:
                     raise RuntimeError("已捕获 blob，但未捕获 Arkose sitekey，立即结束；不会调用 YesCaptcha")
                 surl = normalize_surl(catcher.captured_surl or DEFAULT_SURL)
@@ -2682,6 +2799,13 @@ def auto_register(email, identity, firefox_path: str = ""):
 
                     返回 (结果, token)。结果取值：'success' | 'rejected' | 'pending' | 'error:<原因>'。
                     """
+                    remaining = stage_deadline - time.monotonic()
+                    if remaining <= 1.0:
+                        return "error:验证码阶段预算耗尽", ""
+                    if registration_success_snapshot(page, email).get("success"):
+                        print("\n✓ 进入下一轮尝试前已确认注册成功，停止求解")
+                        return "success", ""
+                    attempt_deadline = time.monotonic() + min(SOLVER_ATTEMPT_BUDGET, remaining)
                     prefix = "" if attempt_index == 0 else f"native_retry{attempt_index}_"
                     print("\n★ 首选原生路径：在原注册页渲染 Arkose 求解")
                     native_state = registration_gate_state(page)
@@ -2728,7 +2852,15 @@ def auto_register(email, identity, firefox_path: str = ""):
                     # 原页必须用**未被消费过**的 blob。拿一个已经被别处跑过的再跑一遍
                     # 等于没换变量。
                     try:
-                        native_blob = refresh_gate_blob(page, identity, consumed_blobs)
+                        native_blob = refresh_gate_blob(
+                            page,
+                            identity,
+                            consumed_blobs,
+                            timeout=min(
+                                45.0,
+                                max(1.0, stage_deadline - time.monotonic()),
+                            ),
+                        )
                     except Exception as exc:
                         with contextlib.suppress(Exception):
                             save_registration_diagnostics(
@@ -2757,7 +2889,9 @@ def auto_register(email, identity, firefox_path: str = ""):
                     native_catcher = RuyiArkoseImageCatcher(page)
                     native_catcher.start()
                     try:
-                        native_token = auto_solve_native_tab(page, native_catcher, out)
+                        native_token = auto_solve_native_tab(
+                            page, native_catcher, out, deadline=attempt_deadline
+                        )
                     except Exception as exc:
                         save_registration_diagnostics(
                             page, out,
@@ -2773,9 +2907,19 @@ def auto_register(email, identity, firefox_path: str = ""):
                     inject_result = inject_token_and_submit(page, native_token)
                     print(f"原生 Token 注入结果: {inject_result}")
                     if not inject_result.get("ok"):
+                        # token 已经解出，先复用同一 token 重试注入，不重新求解。
+                        print("  注入失败，复用已解 token 重试一次（不重复求解）")
+                        time.sleep(0.5)
+                        inject_result = inject_token_and_submit(page, native_token)
+                        print(f"  复用注入结果: {inject_result}")
+                    if not inject_result.get("ok"):
                         return f"error:原生 Token 注入失败: {inject_result}", native_token
 
-                    result = wait_captcha_gate_outcome(page, email, timeout=30.0)
+                    result = wait_captcha_gate_outcome(
+                        page,
+                        email,
+                        timeout=min(30.0, max(1.0, stage_deadline - time.monotonic())),
+                    )
                     return result, native_token
 
                 def _harness_attempt(attempt_index: int, attempt_blob: str, seed: Optional[dict]) -> tuple[str, str, Optional[dict]]:
@@ -2785,6 +2929,13 @@ def auto_register(email, identity, firefox_path: str = ""):
                     """
                     # 该 blob 一旦交给求解页，无论成功失败都不能再当"未消费"用。
                     consumed_blobs.add(attempt_blob)
+                    remaining = stage_deadline - time.monotonic()
+                    if remaining <= 1.0:
+                        return "error:验证码阶段预算耗尽", "", seed
+                    if registration_success_snapshot(page, email).get("success"):
+                        print("\n✓ 进入 harness 尝试前已确认注册成功，停止求解")
+                        return "success", "", seed
+                    attempt_deadline = time.monotonic() + min(SOLVER_ATTEMPT_BUDGET, remaining)
                     prefix = "" if attempt_index == 0 else f"retry{attempt_index}_"
                     solver_tab = page.new_tab(background=False)
                     html = build_solver_harness(public_key, attempt_blob, surl)
@@ -2800,6 +2951,7 @@ def auto_register(email, identity, firefox_path: str = ""):
                             answer_prefix=prefix.rstrip("_") or "",
                             reuse_wave=seed,
                             root_page=page,
+                            deadline=attempt_deadline,
                         )
                     except Exception as exc:
                         # 页面已经打开；POW_FAILED 发生在出题之前。先留档再关标签，
@@ -2829,9 +2981,19 @@ def auto_register(email, identity, firefox_path: str = ""):
                     inject_result = inject_token_and_submit(page, solved_token)
                     print(f"Token 注入结果: {inject_result}")
                     if not inject_result.get("ok"):
+                        # 同上：token 已解出，先复用同一 token 重试注入，不重新求解。
+                        print("  注入失败，复用已解 token 重试一次（不重复求解）")
+                        time.sleep(0.5)
+                        inject_result = inject_token_and_submit(page, solved_token)
+                        print(f"  复用注入结果: {inject_result}")
+                    if not inject_result.get("ok"):
                         return f"error:Token 注入失败: {inject_result}", solved_token, replay
 
-                    outcome = wait_captcha_gate_outcome(page, email, timeout=30.0)
+                    outcome = wait_captcha_gate_outcome(
+                        page,
+                        email,
+                        timeout=min(30.0, max(1.0, stage_deadline - time.monotonic())),
+                    )
                     return outcome, solved_token, replay
 
                 # 首选原生路径：原页自带 arkose-script，让站点自己渲染并求解。
@@ -2860,7 +3022,8 @@ def auto_register(email, identity, firefox_path: str = ""):
                 else:
                     native_try = 1
                     while (str(outcome).startswith("error:") or outcome == "rejected") \
-                            and native_try < MAX_NATIVE_ATTEMPTS:
+                            and native_try < MAX_NATIVE_ATTEMPTS \
+                            and time.monotonic() < stage_deadline:
                         print(f"\n⚠️ 原生路径失败，就地重试 ({native_try}/{MAX_NATIVE_ATTEMPTS - 1})")
                         outcome, token = _native_attempt(native_try)
                         attempt_log.append({
@@ -2874,6 +3037,7 @@ def auto_register(email, identity, firefox_path: str = ""):
 
                 # 原生路径（含重试）也走不通时才回退到 harness（跨 realm）。
                 if outcome not in ("terminal", "unsupported-provider") \
+                        and time.monotonic() < stage_deadline \
                         and (str(outcome).startswith("error:") or outcome == "rejected"):
                     why = "原生求解报错" if str(outcome).startswith("error:") else "原生 token 被服务端拒绝"
                     print(f"\n⚠️ {why}，回退到 harness（同浏览器求解标签页）路径")
@@ -2886,7 +3050,9 @@ def auto_register(email, identity, firefox_path: str = ""):
                     # harness 自己失败（POW_FAILED 等，token 还没产出）时，同一
                     # 路径重开一次换 challenge。这不是换 realm，重开超过一次没意义。
                     attempt = 1
-                    while str(outcome).startswith("error:") and attempt < MAX_HARNESS_ATTEMPTS:
+                    while str(outcome).startswith("error:") \
+                            and attempt < MAX_HARNESS_ATTEMPTS \
+                            and time.monotonic() < stage_deadline:
                         print(f"\n⚠️ harness 求解页 Arkose 失败，重开求解页再试一次 ({attempt}/{MAX_HARNESS_ATTEMPTS - 1})")
                         fresh_blob = catcher.captured_blob or blob
                         outcome, token, replay_wave = _harness_attempt(attempt, fresh_blob, replay_wave)
@@ -2899,7 +3065,9 @@ def auto_register(email, identity, firefox_path: str = ""):
                     # 服务端拒绝已解出的 token 时，再带着当前 blob 重开求解页。
                     # Arkose 每次都会换一个 challenge，换一个通常就能被接受。
                     rejected = 0
-                    while outcome == "rejected" and rejected < MAX_TOKEN_ATTEMPTS - 1:
+                    while outcome == "rejected" \
+                            and rejected < MAX_TOKEN_ATTEMPTS - 1 \
+                            and time.monotonic() < stage_deadline:
                         print(f"\n⚠️ 服务端未接受本次 token，重开求解页重试 ({rejected + 1}/{MAX_TOKEN_ATTEMPTS - 1})")
                         fresh_blob = catcher.captured_blob or blob
                         outcome, token, replay_wave = _harness_attempt(attempt, fresh_blob, replay_wave)
@@ -2929,6 +3097,11 @@ def auto_register(email, identity, firefox_path: str = ""):
                     print("\n✓ 已确认注册成功页面")
                     wait_user("查看结果后按回车关闭浏览器...")
                     return 0
+                if time.monotonic() >= stage_deadline:
+                    raise RuntimeError(
+                        f"验证码阶段超过 {CAPTCHA_STAGE_BUDGET:.0f} 秒预算，停止重试；"
+                        f"已保存 attempts.json（{len(attempt_log)} 次尝试）与诊断文件。"
+                    )
                 if str(outcome).startswith("error:"):
                     raise RuntimeError(f"求解流程中断：{str(outcome)[len('error:'):]}")
                 if outcome == "unsupported-provider":

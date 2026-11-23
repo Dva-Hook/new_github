@@ -640,10 +640,26 @@ def try_extract_blob_from_runtime(page) -> Optional[str]:
     return None
 
 
+def _site_key_from_url(value: str) -> str:
+    """从 Arkose api.js 地址里取 sitekey（``/v2/<key>/api.js``）。"""
+    match = re.search(
+        r"(?:/v\d+/|[?&#]pk=|#)([0-9A-F]{8}-[0-9A-F-]{27,})", str(value or ""), re.I
+    )
+    return match.group(1).upper() if match else ""
+
+
 def detect_arkose_context(page, catcher: Optional[RuyiArkoseCatcher]) -> Dict[str, Any]:
+    """读取本次 gate 的 Arkose 上下文，并对 sitekey 来源做冲突校验。
+
+    ``data-captcha-src`` / ``data-captcha-public-key`` 属于本次 gate 的
+    capture 元素，是权威值；``catcher.captured_pk`` 只是网络旁证。页面可能
+    先发旧 key 的请求、再用新 key 渲染本次 gate（实测日志里就出现过
+    B7D8911C 与 E8A75615 并存）。两者不一致必须报冲突，不能静默用捕获值——
+    否则会拿错误的 public_key 反复求解，每次都被 Arkose 判无效。
+    """
     result: Dict[str, Any] = {
         "found": False,
-        "siteKey": catcher.captured_pk if catcher else None,
+        "siteKey": None,
         "surl": None,
         "websiteURL": page.url,
         "siteOrigin": origin_from_url(page.url),
@@ -668,9 +684,11 @@ def detect_arkose_context(page, catcher: Optional[RuyiArkoseCatcher]) -> Dict[st
       return {
         hasCaptureInput: !!capture,
         dataArkoseSrc: capture ? (capture.getAttribute('data-captcha-src') || capture.getAttribute('data-arkose-src') || '') : '',
+        capturePublicKey: capture ? (capture.getAttribute('data-captcha-public-key') || capture.getAttribute('data-pkey') || '') : '',
         candidates: Array.from(new Set(candidates))
       };
     })();"""
+    capture_keys: list[tuple[str, str]] = []
     for ctx in all_contexts(page):
         with contextlib.suppress(Exception):
             dom = ctx.run_js(js, timeout=5)
@@ -678,6 +696,9 @@ def detect_arkose_context(page, catcher: Optional[RuyiArkoseCatcher]) -> Dict[st
                 result["found"] = bool(result["found"] or dom.get("hasCaptureInput") or dom.get("candidates"))
                 if dom.get("dataArkoseSrc"):
                     result["dataArkoseSrc"] = dom.get("dataArkoseSrc")
+                capture_pk = str(dom.get("capturePublicKey") or "").strip().upper()
+                if capture_pk:
+                    capture_keys.append((capture_pk, "dom:data-captcha-public-key"))
                 result["candidateURLs"].extend(dom.get("candidates") or [])
         with contextlib.suppress(Exception):
             url = ctx.url or ""
@@ -685,16 +706,54 @@ def detect_arkose_context(page, catcher: Optional[RuyiArkoseCatcher]) -> Dict[st
                 result["candidateURLs"].append(url)
                 result["found"] = True
 
+    if result.get("dataArkoseSrc"):
+        capture_src_key = _site_key_from_url(str(result["dataArkoseSrc"]))
+        if capture_src_key:
+            capture_keys.append((capture_src_key, "dom:data-captcha-src"))
+
+    candidate_keys: list[tuple[str, str]] = []
     for candidate in list(dict.fromkeys(result["candidateURLs"])):
-        if not result.get("siteKey"):
-            m = re.search(r"(?:/v\d+/|[?&#]pk=|#)([0-9A-F]{8}-[0-9A-F-]{27,})", candidate, re.I)
-            if m:
-                result["siteKey"] = m.group(1)
+        candidate_key = _site_key_from_url(candidate)
+        if candidate_key:
+            candidate_keys.append((candidate_key, "dom:arkose-src"))
         if not result.get("surl"):
             with contextlib.suppress(Exception):
                 host = urlsplit(candidate if "://" in candidate else "https:" + candidate).netloc
                 if re.search(r"arkoselabs\.com$|funcaptcha\.com$", host, re.I):
                     result["surl"] = host
+
+    network_key = (
+        str(getattr(catcher, "captured_pk", "") or "").strip().upper() if catcher else ""
+    )
+    capture_set = {key for key, _ in capture_keys}
+    if len(capture_set) > 1:
+        details = "，".join(
+            sorted(f"{key}（{source}）" for key, source in capture_keys)
+        )
+        raise ValueError(f"Arkose sitekey 冲突：capture 元素声明了多个值：{details}")
+    if capture_set:
+        site_key = next(iter(capture_set))
+        conflicting = {key for key, _ in candidate_keys if key != site_key}
+        if network_key and network_key != site_key:
+            conflicting.add(network_key)
+        if conflicting:
+            raise ValueError(
+                f"Arkose sitekey 冲突：capture 元素为 {site_key}，"
+                f"网络/DOM 其它来源为 {', '.join(sorted(conflicting))}；"
+                "拒绝用错 public_key 求解"
+            )
+        result["siteKey"] = site_key
+    else:
+        distinct = {key for key, _ in candidate_keys}
+        if network_key:
+            distinct.add(network_key)
+        if len(distinct) > 1:
+            raise ValueError(
+                "Arkose sitekey 冲突：同时出现多个候选 "
+                + "，".join(sorted(distinct))
+                + "；无法确定本次 gate 的 public_key"
+            )
+        result["siteKey"] = next(iter(distinct)) if distinct else None
 
     result["candidateURLs"] = list(dict.fromkeys(result["candidateURLs"]))
     result["surl"] = normalize_surl(result.get("surl"))

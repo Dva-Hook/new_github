@@ -460,6 +460,83 @@ def ensure_supported_captcha_provider(context: Mapping[str, Any]) -> str:
     return provider
 
 
+def _site_key_from_src(value: str) -> str:
+    """从 Arkose api.js 地址里取 sitekey（``/v2/<key>/api.js``）。"""
+    match = re.search(
+        r"/(?:v\d+|fc/gt2/public_key)/([0-9a-f-]{36})(?:/api\.js)?",
+        html_lib.unescape(str(value or "")),
+        re.I,
+    )
+    return match.group(1).upper() if match else ""
+
+
+def _resolve_site_key(text: str) -> str:
+    """解析本次 gate 的 sitekey，并在来源冲突时显式失败。
+
+    ``data-captcha-src`` / ``data-captcha-public-key`` 属于本次 gate 的
+    capture 元素，是权威值；页面里的内联 JSON、其它 ``api.js`` 引用可能是
+    旧版或别的 Arkose 实例。实测静默取第一个匹配会用旧 key 去求解，Arkose
+    每次判无效，重试被拖成死循环。因此：
+
+    - capture 元素内部出现多个 key → 冲突；
+    - capture 元素与其它来源不一致 → 冲突；
+    - 没有 capture 元素且候选 key 不唯一 → 冲突。
+
+    冲突一律抛 ``ValueError``，让上层立即停手换会话，而不是继续烧重试。
+    """
+    authoritative: list[tuple[str, str]] = []
+    for match in re.finditer(
+        r"data-(?:captcha|arkose)-src\s*=\s*[\"']([^\"']+)[\"']", text, re.I
+    ):
+        key = _site_key_from_src(match.group(1))
+        if key:
+            authoritative.append((key, "html:data-captcha-src"))
+    for match in re.finditer(
+        r"data-(?:captcha-public-key|pkey)\s*=\s*[\"']([0-9a-f-]{36})[\"']",
+        text,
+        re.I,
+    ):
+        authoritative.append((match.group(1).upper(), "html:data-captcha-public-key"))
+
+    others: list[tuple[str, str]] = []
+    for match in re.finditer(
+        r"[\"'](?:publicKey|public_key|siteKey|pkey)[\"']\s*:\s*[\"']([0-9a-f-]{36})[\"']",
+        text,
+        re.I,
+    ):
+        others.append((match.group(1).upper(), "html:publicKey-json"))
+    for match in re.finditer(
+        r"/(?:v\d+|fc/gt2/public_key)/([0-9a-f-]{36})(?:/api\.js)?", text, re.I
+    ):
+        others.append((match.group(1).upper(), "html:arkose-src"))
+
+    authoritative_keys = {key for key, _ in authoritative}
+    if len(authoritative_keys) > 1:
+        details = "，".join(
+            sorted(f"{key}（{source}）" for key, source in authoritative)
+        )
+        raise ValueError(f"Arkose sitekey 冲突：capture 元素声明了多个值：{details}")
+    if authoritative_keys:
+        site_key = next(iter(authoritative_keys))
+        conflicting = sorted({key for key, _ in others if key != site_key})
+        if conflicting:
+            raise ValueError(
+                f"Arkose sitekey 冲突：capture 元素为 {site_key}，"
+                f"页面其它来源为 {', '.join(conflicting)}；"
+                "拒绝用错 public_key 求解"
+            )
+        return site_key
+
+    distinct = sorted({key for key, _ in others})
+    if len(distinct) > 1:
+        raise ValueError(
+            "Arkose sitekey 冲突：页面同时出现多个候选 "
+            + "，".join(distinct)
+            + "；无法确定本次 gate 的 public_key"
+        )
+    return distinct[0] if distinct else ""
+
+
 def detect_arkose_context(html: str, website_url: str) -> dict[str, Any]:
     text = html_lib.unescape(str(html or ""))
     candidates: list[tuple[str, str]] = []
@@ -477,18 +554,7 @@ def detect_arkose_context(html: str, website_url: str) -> dict[str, Any]:
         candidates.extend((label, match.group(1)) for match in re.finditer(pattern, text, re.I))
     blob, source = _first_valid_blob(candidates)
 
-    site_key = ""
-    for pattern in (
-        r"[\"'](?:publicKey|public_key|siteKey|pkey)[\"']\s*:\s*[\"']([0-9a-f-]{36})[\"']",
-        # 现行页面：data-captcha-src="//host/v2/<siteKey>/api.js"，也可能省协议。
-        r"/(?:v\d+|fc/gt2/public_key)/([0-9a-f-]{36})/api\.js",
-        r"/(?:v\d+|fc/gt2/public_key)/([0-9a-f-]{36})",
-        r"data-pkey=[\"']([0-9a-f-]{36})[\"']",
-    ):
-        match = re.search(pattern, text, re.I)
-        if match:
-            site_key = match.group(1).upper()
-            break
+    site_key = _resolve_site_key(text)
 
     surl = ""
     for pattern in (
